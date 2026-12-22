@@ -17,6 +17,15 @@ The useful public result is a Turnip change that exposes single-sample sparse 2D
 | [analysis/fsr3_1_4_pacer_sim.py](analysis/fsr3_1_4_pacer_sim.py) | Model of the public FSR 3.1.4 frame-generation pacer |
 | [docs/vkd3d-turnip-alignment.md](docs/vkd3d-turnip-alignment.md) | A 64 KiB buffer-address hypothesis that the device run disproved |
 | [diagnostics/](diagnostics/) | Warn-only vkd3d logs used to test those hypotheses. Not an upstream proposal |
+| [tests/](tests/) | Offline tests for the scripts. No device, GPU, or network |
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests -t .
+```
+
+`pytest` also works. Run it on Linux for full coverage: the tests that need a pty, a POSIX shell, or non-blocking pipes are skipped on Windows. The tests use fake processes and fake counter streams. They do not check the kernel ioctl, Turnip, Gamescope, or a real Godot run.
 
 ## Device
 

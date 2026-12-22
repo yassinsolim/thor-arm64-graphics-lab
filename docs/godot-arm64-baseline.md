@@ -19,9 +19,11 @@ Both runs exited 0, reported 1280x720, and stayed on GPU clock 680 MHz. Process 
 
 Mobile is the faster renderer at the same scene, about 1.8 times the frame count, and both are GPU-bound. A native 1920x1080 Mobile repeat (no viewport scale) was 594 frames, p50 33.20 ms, GPU busy 0.932. Dropping the 3D size to 1280x720 is a real gain, and the GPU stays full.
 
+The `gpu_busy` values here and below are low by about 1 to 7 points. The script that made them divided GPU time over the measured 20 s by `wall_s`, which also covers process shutdown. The same JSON holds what is needed to correct them: engine time over the time of the last sample gives 0.984 to 0.996 for every run used in this document. The shadows-off run below reads 0.979 only because its shutdown was about a second shorter than the others. The published numbers are left as measured. The runs are still GPU-bound. `sample_host.py` now divides by the sampled time.
+
 ## Config tests
 
-Same camera and seed. Flags are user args after `--benchmark`. Locking vsync every measured frame was tried once and idled the GPU. Those files are in `contaminated-per-frame-lock/` and are not used below. The measured window only locks the viewport before timing starts.
+Same camera and seed. Flags are user args after `--benchmark`. Locking vsync every measured frame was tried once and idled the GPU. Those files are in `contaminated-per-frame-lock/` and are not used below. Three files in the main results directory, `forward_plus-lightmap.json`, `mobile-native-lightmap.json`, and `mobile-native-noshadow.json`, are byte-identical to the copies in there, so do not use them either. The measured window only locks the viewport before timing starts.
 
 | Run | Frames | p50 | GPU busy | CPU s |
 | --- | --- | --- | --- | --- |
