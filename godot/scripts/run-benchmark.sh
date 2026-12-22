@@ -35,20 +35,32 @@ case "$HOST-$ARCH" in
         ;;
 esac
 
+# the documented rsync puts the sampler in this tree. in the repo it is in tools/.
 if [ -f "$ROOT/msm_perfcntr_sample.py" ]; then
     SAMPLER="$ROOT/msm_perfcntr_sample.py"
 else
-    SAMPLER="$ROOT/../msm_perfcntr_sample.py"
+    SAMPLER="$(dirname "$ROOT")/tools/msm_perfcntr_sample.py"
 fi
+
+# results are published, so write paths under the home directory as $HOME/...
+home_relative() {
+    case "$1" in
+        "${HOME:-/nonexistent}"/*) printf '$HOME/%s\n' "${1#"$HOME"/}" ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
 
 echo "importing demo resources"
 # editor-only. finishes the .godot import cache, then quits.
 # the play launch below does not import on its own.
 # macOS 4.5 aborts in --headless --import. the windowed editor import works.
+HEADLESS=--headless
 if [ "$HOST" = "Darwin" ]; then
-    "$GODOT" --import --path "$DEMO" > "$RESULTS/import.log" 2>&1
-else
-    "$GODOT" --headless --import --path "$DEMO" > "$RESULTS/import.log" 2>&1
+    HEADLESS=
+fi
+if ! "$GODOT" $HEADLESS --import --path "$DEMO" > "$RESULTS/import.log" 2>&1; then
+    echo "resource import failed. see $RESULTS/import.log" >&2
+    exit 1
 fi
 
 fail=0
@@ -75,12 +87,12 @@ whole GPU, so the Godot window has to be the thing on screen.
 Start a second forward_plus run, wait for BENCHMARK_MEASURE_START and the
 BENCHMARK_PID line, then:
 
-sudo python3 $SAMPLER \\
+sudo python3 "$(home_relative "$SAMPLER")" \\
   --seconds 20 \\
   --pid PID \\
   --display \${DISPLAY:-:0} \\
   --no-focus-check \\
-  --out $RESULTS/perfcntr-forward_plus.json
+  --out "$(home_relative "$RESULTS/perfcntr-forward_plus.json")"
 
 Use --focus-app N instead of --no-focus-check when xprop shows a numeric
 GAMESCOPE_FOCUSED_APP for this window. The default focus id is 2074920 and
