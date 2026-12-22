@@ -1,0 +1,6 @@
+# Scripts run on Linux. A CRLF checkout breaks them.
+*.sh text eol=lf
+*.py text eol=lf
+
+# Patches are identified by SHA-256 in the docs. Never convert them.
+*.patch -text
