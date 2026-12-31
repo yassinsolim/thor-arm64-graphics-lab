@@ -41,7 +41,7 @@ On the Thor, after the transfer below, the same script unpacks the arm64 editor 
 Host sampling in `scripts/sample_host.py` does not use sudo:
 
 - Godot's own frame-time summary
-- `/proc/<pid>/fdinfo` `drm-engine-gpu` busy, when `/proc` exists
+- `/proc/<pid>/fdinfo` `drm-engine-gpu` busy, when `/proc` exists. `gpu_busy` is engine time divided by `gpu_busy_window_s`, the time up to the last fdinfo reading. The committed JSON predates that field and divided by `wall_s`, which reads a few points low. See `docs/godot-arm64-baseline.md`
 - GPU `cur_freq` under the Adreno devfreq path, and any `thermal_zone` whose type mentions gpu, gpuss, or adreno
 - RSS, MemAvailable, zram from `/proc`
 - `GAMESCOPE_FOCUSED_APP` via `xprop` on `$DISPLAY` or `:0`
@@ -56,6 +56,8 @@ The script writes `results/<host>-<arch>/counters-optional.txt` and does not run
 
 - `--focus-app N` to require a different Gamescope id
 - `--no-focus-check` to log focus and skip that settings file
+- `--allow-current` to log focus and record that settings file, but refuse for neither
+- `--pid N` for the process whose fdinfo GPU time is recorded. Without it those fields are null
 - `--display` (default `:0`, unchanged for the old capture)
 
 Run that only by hand, during a second launch, after `BENCHMARK_MEASURE_START`. The printed command is in the results directory. It needs sudo because the kernel stream is `CAP_PERFMON`. Closing it releases the one global counter stream.
@@ -71,7 +73,7 @@ A local macOS boot check on Oct 2 finished both renderers and exited 0. It used 
 
 Mobile printed that MetalFX Temporal, SSAO, and volumetric fog are Forward+ only. That is the demo applying its own defaults. The window still measured and quit 0. On Linux the scale mode is the demo's FSR2 default instead of MetalFX. SSAO and volumetric fog can still warn under Mobile. That warning is not a stop.
 
-Thor numbers from the same day are in `THOR-2026-10-02.md`. That run used Turnip on the Adreno 740. The Mac table above is only a boot check.
+Thor numbers from the same day are in `docs/godot-arm64-baseline.md`. That run used Turnip on the Adreno 740. The Mac table above is only a boot check.
 
 A renderer succeeds when the process exits 0, `BENCHMARK_DONE` has at least 30 frames, and the reported size is 1280x720.
 
@@ -106,10 +108,10 @@ Needs a C++ toolchain, Python, and SCons. Point `run-benchmark.sh` at that `bin/
 
 ## After VRChat
 
-From the resumes repo, once the Thor is free. This does not start counters and does not touch Steam.
+From the root of this repo, once the Thor is free. This does not start counters and does not touch Steam. `/src` is excluded because the run script clones the demo itself and cannot reuse a copy without its `.git`.
 
 ```sh
-rsync -a --exclude src/tps-demo/.git --exclude src/tps-demo/.godot --exclude cache/macos --exclude results \
+rsync -a --exclude /src --exclude cache/macos --exclude results \
   godot/ thor:~/godot-arm64-benchmark/ && \
 rsync -a tools/msm_perfcntr_sample.py thor:~/godot-arm64-benchmark/msm_perfcntr_sample.py && \
 ssh thor 'sh ~/godot-arm64-benchmark/scripts/run-benchmark.sh'

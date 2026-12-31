@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import statistics
 import unittest
 from dataclasses import dataclass
@@ -15,6 +14,8 @@ INT64_MAX = (1 << 63) - 1
 
 
 def percentile(values: list[float], q: float) -> float:
+    if not values:
+        raise ValueError("percentile of no values")
     ordered = sorted(values)
     index = min(len(ordered) - 1, round(q * (len(ordered) - 1)))
     return ordered[index]
@@ -73,9 +74,12 @@ def simulate(
     becomes ready after real rendering plus interpolation work. the real
     image is already ready when interpolation completes.
     """
+    if pairs < 2:
+        raise ValueError("need at least 2 pairs to have both interval kinds")
     previous_real = 0.0
     previous_present = 0.0
     events: list[PresentedFrame] = []
+    spins: list[float] = []
 
     for _ in range(pairs):
         generated_ready = previous_real + real_gpu_ms + interpolation_gpu_ms
@@ -98,8 +102,12 @@ def simulate(
                 generated_ready,
                 real_ready,
             )
+        for event in pair:
+            # the presenter handles one frame at a time, so it cannot spin
+            # for this frame before the previous present returned.
+            spins.append(event.present_ms - max(event.ready_ms, previous_present))
+            previous_present = event.present_ms
         events.extend(pair)
-        previous_present = pair[-1].present_ms
         previous_real = pair[-1].present_ms
 
     intervals = [
@@ -109,6 +117,8 @@ def simulate(
     generated_intervals = intervals[0::2]
     real_intervals = intervals[1::2]
     duration = events[-1].present_ms - events[0].present_ms
+    if duration <= 0:
+        raise ValueError("the inputs give no elapsed time")
     fps = (len(events) - 1) * 1000.0 / duration
     return {
         "fps": fps,
@@ -117,9 +127,7 @@ def simulate(
         "generated_interval_p50_ms": percentile(generated_intervals, 0.50),
         "real_interval_p50_ms": percentile(real_intervals, 0.50),
         "zero_or_sub_ms_intervals": sum(value < 1.0 for value in intervals),
-        "busy_spin_ms_per_present": statistics.mean(
-            max(0.0, event.present_ms - event.ready_ms) for event in events
-        ),
+        "busy_spin_ms_per_present": statistics.mean(spins),
         "events": len(events),
     }
 

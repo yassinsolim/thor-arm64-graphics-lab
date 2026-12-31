@@ -31,6 +31,11 @@ STREAM = 0x1
 UPDATE = 0x2
 GROUP_SIZE = 32
 
+TFD_INI = (
+    ".local/share/Steam/steamapps/compatdata/2074920/pfx/drive_c/users/steamuser"
+    "/AppData/Local/M1/Saved/Config/Windows/GameUserSettings.ini"
+)
+
 # (group, countable id, name). Slot counts on a7xx: SP 24, TP 12, UCHE 12,
 # CCU 5, CP 14 with slot 0 reserved. The kernel allocates the global stream
 # from the high slots, so these fit without using CP slot 0.
@@ -133,7 +138,7 @@ def gpu_freq():
     path = Path("/sys/devices/platform/soc@0/3d00000.gpu/devfreq/3d00000.gpu/cur_freq")
     try:
         return int(path.read_text().strip())
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 
@@ -141,9 +146,11 @@ def fdinfo_gpu(pid):
     base = Path(f"/proc/{pid}/fdinfo")
     best = None
     best_v = -1
-    if not base.is_dir():
+    try:
+        names = list(base.iterdir())
+    except OSError:
         return None
-    for name in base.iterdir():
+    for name in names:
         try:
             text = name.read_text()
         except OSError:
@@ -215,13 +222,17 @@ def parse_sample(data, names):
     return timestamp, seqno, dict(zip(names, values))
 
 
+def follows(seqno, previous):
+    return seqno == (previous + 1) & 0xFFFFFFFF
+
+
 def sample(stream, seconds, names, period, expected_focus=2074920, check_focus=True, display=":0"):
+    """Return rows, gap count, focus log, and why the capture is invalid or None."""
     buf = b""
     rows = []
     gaps = 0
-    last_seq = None
     focus_log = []
-    lost_focus = None
+    invalid = None
     deadline = time.monotonic() + seconds
     next_focus = time.monotonic()
     while time.monotonic() < deadline:
@@ -231,37 +242,48 @@ def sample(stream, seconds, names, period, expected_focus=2074920, check_focus=T
             focus_log.append({"t": round(now, 3), "focus": seen})
             next_focus = now + 1.0
             if check_focus and seen != expected_focus:
-                lost_focus = seen
+                invalid = f"Gamescope focus is {seen}, want {expected_focus}"
                 break
         try:
             chunk = os.read(stream, 65536)
         except BlockingIOError:
             time.sleep(0.002)
             continue
-        except InterruptedError:
-            break
         if not chunk:
+            invalid = "the counter stream ended early"
             break
         buf += chunk
         while len(buf) >= period:
             timestamp, seqno, values = parse_sample(buf[:period], names)
             buf = buf[period:]
-            if last_seq is not None and seqno != (last_seq + 1) & 0xFFFFFFFF:
+            if rows and not follows(seqno, rows[-1]["seqno"]):
                 gaps += 1
-            last_seq = seqno
             rows.append({"timestamp": timestamp, "seqno": seqno, "values": values})
-    return rows, gaps, focus_log, lost_focus
+    if invalid is None and len(rows) < 2:
+        invalid = f"only {len(rows)} samples"
+    return rows, gaps, focus_log, invalid
 
 
 def deltas(rows):
+    """Sum the change over each unbroken run of samples.
+
+    The kernel restarts seqno when the GPU suspends, which also resets the
+    counters, and when its buffer overflows. A step across such a gap is not
+    a measurement, so it is left out of the counters and always_on_ticks alike.
+    """
     if len(rows) < 2:
         return {}
-    first = rows[0]["values"]
-    last = rows[-1]["values"]
-    out = {}
-    for key in first:
-        out[key] = last[key] - first[key]
-    out["always_on_ticks"] = rows[-1]["timestamp"] - rows[0]["timestamp"]
+    out = dict.fromkeys(rows[0]["values"], 0)
+    out["always_on_ticks"] = 0
+    first = rows[0]
+    for i, last in enumerate(rows):
+        if i + 1 < len(rows) and follows(rows[i + 1]["seqno"], last["seqno"]):
+            continue
+        for key, value in last["values"].items():
+            out[key] += value - first["values"][key]
+        out["always_on_ticks"] += last["timestamp"] - first["timestamp"]
+        if i + 1 < len(rows):
+            first = rows[i + 1]
     return out
 
 
@@ -272,8 +294,8 @@ def ratio(num, den):
 
 
 def summarize(delta):
-    # Ratios are last sample minus first. The 20 s FG-off capture had no
-    # backward steps, and the sum of 5 ms steps matched that span.
+    # Ratios are over the summed deltas. The 20 s FG-off capture had no gaps
+    # and no backward steps, so there they equal last sample minus first.
     # SP/TP/UCHE/CCU/CP counters are core-clock cycles or events, not the
     # 19.2 MHz always-on timestamp. UCHE VBIF "beats" are raw; Mesa's
     # derived byte counters multiply those beats by 32.
@@ -351,7 +373,7 @@ def wait_for_focus(timeout, expected_focus=2074920, check_focus=True, display=":
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seconds", type=float, default=20.0)
-    parser.add_argument("--pid", type=int, default=141377)
+    parser.add_argument("--pid", type=int, help="process whose fdinfo GPU time is recorded")
     parser.add_argument("--out", type=Path, required=False)
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--precheck", action="store_true")
@@ -375,7 +397,7 @@ def main():
     parser.add_argument(
         "--allow-current",
         action="store_true",
-        help="sample even if focus is not 2074920 or frame generation is on",
+        help="log focus but do not refuse, and accept any frame-generation setting",
     )
     args = parser.parse_args()
 
@@ -396,32 +418,28 @@ def main():
 
     if args.out is None and not args.precheck:
         parser.error("--out is required")
+    if args.out is not None and not args.out.parent.is_dir():
+        parser.error(f"no such directory: {args.out.parent}")
 
-    home = Path.home()
-    if os.environ.get("SUDO_USER"):
-        home = Path(pwd.getpwnam(os.environ["SUDO_USER"]).pw_dir)
-    ini = home / ".local/share/Steam/steamapps/compatdata/2074920/pfx/drive_c/users/steamuser/AppData/Local/M1/Saved/Config/Windows/GameUserSettings.ini"
-    settings = ini_flags(ini)
     # the ini and the 2074920 default are the First Descendant capture.
     # another focus id, or an explicit skip, does not read that lobby.
     tfd_gate = args.focus_app == 2074920 and not args.no_focus_check
+    settings = {}
+    if tfd_gate:
+        home = Path.home()
+        if os.environ.get("SUDO_USER"):
+            home = Path(pwd.getpwnam(os.environ["SUDO_USER"]).pw_dir)
+        settings = ini_flags(home / TFD_INI)
     if tfd_gate and not args.allow_current and settings.get("FSR_FG") != "False":
         print(f"refusing: FSR_FG={settings.get('FSR_FG')}. Turn frame generation off on the lobby first.")
         return 2
-    check_focus = not args.no_focus_check
-    focus = wait_for_focus(
-        0 if (args.allow_current or args.no_focus_check) else args.focus_wait,
-        args.focus_app,
-        check_focus and not args.allow_current,
-        args.display,
-    )
+    check_focus = not (args.no_focus_check or args.allow_current)
+    focus = wait_for_focus(args.focus_wait, args.focus_app, check_focus, args.display)
     if args.precheck:
         print(f"precheck focus={focus} FSR_FG={settings.get('FSR_FG')} pid={args.pid}")
         print("xauthority: none, Xwayland :0 is started without -auth")
-        if args.no_focus_check:
-            return 0
-        return 0 if focus == args.focus_app else 2
-    if check_focus and not args.allow_current and focus != args.focus_app:
+        return 0 if focus == args.focus_app or not check_focus else 2
+    if check_focus and focus != args.focus_app:
         print(f"refusing: Gamescope focus is {focus}, want {args.focus_app}")
         return 2
 
@@ -439,7 +457,7 @@ def main():
     wall0 = time.time()
     mono0 = time.monotonic()
     try:
-        rows, gaps, focus_log, lost_focus = sample(
+        rows, gaps, focus_log, invalid = sample(
             stream, args.seconds, names, period,
             args.focus_app, check_focus, args.display,
         )
@@ -458,8 +476,8 @@ def main():
         "settings": settings,
         "focus": focus,
         "focus_log": focus_log,
-        "valid": lost_focus is None,
-        "lost_focus": lost_focus,
+        "valid": invalid is None,
+        "invalid_reason": invalid,
         "pid": args.pid,
         "wall_start": wall0,
         "wall_end": wall1,
@@ -476,9 +494,9 @@ def main():
     }
     args.out.write_text(json.dumps(report))
     give_file_to_sudo_user(args.out)
-    print(f"wrote {args.out} samples {len(rows)} gaps {gaps} valid {lost_focus is None}")
-    if lost_focus is not None:
-        print(f"invalid: Gamescope focus left the game ({lost_focus})")
+    print(f"wrote {args.out} samples {len(rows)} gaps {gaps} valid {invalid is None}")
+    if invalid is not None:
+        print(f"invalid: {invalid}")
         return 3
     for key, value in report["summary"].items():
         if isinstance(value, float):

@@ -17,6 +17,8 @@ from pathlib import Path
 
 
 MEASURE_SEC = 20.0
+SAMPLE_SEC = 0.5
+EXIT_TIMEOUT = 15.0
 READY_TIMEOUT = 600.0
 MEM_AVAILABLE_MIN_KB = int(1.5 * 1024 * 1024)
 ZRAM_USED_MAX_KB = 6 * 1024 * 1024
@@ -63,9 +65,11 @@ def fdinfo_gpu(pid):
     base = Path(f"/proc/{pid}/fdinfo")
     best = None
     best_v = -1
-    if not base.is_dir():
+    try:
+        names = list(base.iterdir())
+    except OSError:
         return None
-    for name in base.iterdir():
+    for name in names:
         text = read_text(name)
         if "drm-engine-gpu" not in text:
             continue
@@ -158,14 +162,6 @@ def focus_id(display):
     return None
 
 
-def percentile(values, q):
-    if not values:
-        return None
-    ordered = sorted(values)
-    idx = int(q * (len(ordered) - 1))
-    return ordered[idx]
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--godot", required=True)
@@ -199,7 +195,7 @@ def main():
     proc = subprocess.Popen(cmd, stdout=slave, stderr=slave, stdin=slave, close_fds=True)
     os.close(slave)
     lines = []
-    pending = ""
+    pending = b""
     ready = None
     measure_start = None
     done = None
@@ -207,9 +203,33 @@ def main():
     stop = None
     samples = []
     fd_start = None
+    fd_last = None
+    fd_window = None
     cpu_start = None
-    deadline = time.monotonic() + READY_TIMEOUT
     cpu_last = None
+    deadline = time.monotonic() + READY_TIMEOUT
+
+    def take_sample():
+        nonlocal fd_last, fd_window, cpu_last
+        elapsed = time.monotonic() - measure_start
+        # After the process exits these read None. Keep the last real value,
+        # and the time it was read.
+        engine = fdinfo_gpu(proc.pid)
+        if engine is not None:
+            fd_last = engine
+            fd_window = elapsed
+        cpu = proc_cpu_jiffies(proc.pid)
+        if cpu is not None:
+            cpu_last = cpu
+        samples.append({
+            "t": round(elapsed, 3),
+            "rss_kb": proc_rss_kb(proc.pid),
+            "gpu_hz": gpu_clock_hz(),
+            "gpu_temp_c": gpu_temp_c(),
+            "mem_available_kb": meminfo().get("MemAvailable"),
+            "focus": focus_id(args.display),
+            "fdinfo_engine_ns": engine,
+        })
 
     def take_line(line):
         nonlocal ready, measure_start, done, fail, fd_start, cpu_start
@@ -224,63 +244,64 @@ def main():
             cpu_start = proc_cpu_jiffies(proc.pid)
             print(f"BENCHMARK_PID {proc.pid}", flush=True)
         elif line.startswith("BENCHMARK_DONE"):
-            done = line[len("BENCHMARK_DONE "):].strip()
+            done = line[len("BENCHMARK_DONE"):].strip()
+            if measure_start is not None:
+                take_sample()
         elif line.startswith("BENCHMARK_FAIL"):
-            fail = line.split(None, 1)[1].strip() if " " in line else "fail"
+            fail = line[len("BENCHMARK_FAIL"):].strip() or "fail"
 
-    while True:
+    def read_pty():
+        """Return bytes, None when idle, or b"" once no more can come."""
+        # Check before the wait, so output written just before exit is read.
+        exited = proc.poll() is not None
+        readable, _, _ = select.select([master], [], [], 0.2)
+        if not readable:
+            return b"" if exited else None
+        try:
+            return os.read(master, 65536)
+        except OSError:
+            return b""
+
+    def take_output(chunk):
+        nonlocal pending
+        *complete, pending = (pending + chunk).split(b"\n")
+        for raw in complete:
+            line = raw.decode("utf-8", errors="replace").rstrip("\r")
+            if line:
+                take_line(line)
+
+    while done is None and fail is None:
         now = time.monotonic()
         if measure_start is None and now > deadline:
             stop = "no BENCHMARK_MEASURE_START within 600s"
+        elif measure_start is not None:
+            elapsed = now - measure_start
+            stop = memory_stop()
+            if stop is None and elapsed > MEASURE_SEC + 30:
+                stop = "measure window exceeded 50s without BENCHMARK_DONE"
+            if stop is None and (not samples or elapsed - samples[-1]["t"] >= SAMPLE_SEC):
+                take_sample()
+        if stop:
             proc.send_signal(signal.SIGTERM)
             break
-        if measure_start is not None:
-            pressure = memory_stop()
-            if pressure:
-                stop = pressure
-                proc.send_signal(signal.SIGTERM)
-                break
-            elapsed = now - measure_start
-            if len(samples) == 0 or now - samples[-1]["t"] >= 0.5:
-                cpu_last = proc_cpu_jiffies(proc.pid)
-                samples.append({
-                    "t": round(elapsed, 3),
-                    "rss_kb": proc_rss_kb(proc.pid),
-                    "gpu_hz": gpu_clock_hz(),
-                    "gpu_temp_c": gpu_temp_c(),
-                    "mem_available_kb": meminfo().get("MemAvailable"),
-                    "focus": focus_id(args.display),
-                    "fdinfo_engine_ns": fdinfo_gpu(proc.pid),
-                })
-            if done is not None or fail is not None:
-                break
-            if elapsed > MEASURE_SEC + 30:
-                stop = "measure window exceeded 50s without BENCHMARK_DONE"
-                proc.send_signal(signal.SIGTERM)
-                break
-        readable, _, _ = select.select([master], [], [], 0.2)
-        if not readable:
-            if proc.poll() is not None:
-                break
-            continue
-        try:
-            chunk = os.read(master, 65536)
-        except OSError:
+        chunk = read_pty()
+        if chunk:
+            take_output(chunk)
+        elif chunk is not None:
             break
-        if not chunk:
-            if proc.poll() is not None:
-                break
-            continue
-        pending += chunk.decode("utf-8", errors="replace")
-        while "\n" in pending:
-            line, pending = pending.split("\n", 1)
-            line = line.rstrip("\r")
-            if line:
-                take_line(line)
+
+    # Keep reading while the child shuts down. A full pty would block it.
+    exit_deadline = time.monotonic() + EXIT_TIMEOUT
+    while time.monotonic() < exit_deadline:
+        chunk = read_pty()
+        if chunk:
+            take_output(chunk)
+        elif chunk is not None:
+            break
     if pending.strip():
-        take_line(pending.strip())
+        take_line(pending.decode("utf-8", errors="replace").strip())
     try:
-        proc.wait(timeout=15)
+        proc.wait(timeout=max(0.0, exit_deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait(timeout=5)
@@ -292,19 +313,21 @@ def main():
         try:
             summary = json.loads(done)
         except json.JSONDecodeError:
+            pass
+        if not isinstance(summary, dict):
             summary = {"raw": done}
-    fd_end = samples[-1]["fdinfo_engine_ns"] if samples else None
     wall = None
     busy = None
     if measure_start is not None:
         wall = time.monotonic() - measure_start
-    if fd_start is not None and fd_end is not None and wall:
-        busy = (fd_end - fd_start) / (wall * 1e9)
-    cpu_end = cpu_last if cpu_last is not None else proc_cpu_jiffies(proc.pid)
+    # Divide by the time up to the last engine reading. wall_s also covers
+    # process shutdown, which would understate a saturated GPU.
+    if fd_start is not None and fd_window:
+        busy = (fd_last - fd_start) / (fd_window * 1e9)
     hz = os.sysconf(os.sysconf_names["SC_CLK_TCK"]) if "SC_CLK_TCK" in os.sysconf_names else None
     cpu_s = None
-    if cpu_start is not None and cpu_end is not None and hz:
-        cpu_s = (cpu_end - cpu_start) / hz
+    if cpu_start is not None and cpu_last is not None and hz:
+        cpu_s = (cpu_last - cpu_start) / hz
     focuses = [row["focus"] for row in samples if row["focus"] is not None]
     focus = focuses[-1] if focuses else focus_id(args.display)
     report = {
@@ -318,17 +341,19 @@ def main():
         "stop": stop,
         "wall_s": wall,
         "gpu_busy": busy,
+        "gpu_busy_window_s": fd_window,
         "cpu_s": cpu_s,
         "focus": focus,
         "display": args.display,
         "samples": samples,
-        "log": str(log_path),
+        # Name only. These reports are published, and it sits beside this file.
+        "log": log_path.name,
     }
     args.out.write_text(json.dumps(report, indent=2) + "\n")
     print(f"wrote {args.out}")
     if stop or fail or proc.returncode not in (0, None):
         return 1
-    if not summary or summary.get("frames", 0) < 30:
+    if not summary or (summary.get("frames") or 0) < 30:
         return 1
     if summary.get("width") != 1280 or summary.get("height") != 720:
         print(f"window size {summary.get('width')}x{summary.get('height')}")

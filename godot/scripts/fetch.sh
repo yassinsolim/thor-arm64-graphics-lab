@@ -11,7 +11,9 @@ base="https://github.com/godotengine/godot/releases/download/4.5-stable"
 fetch() {
     name=$1
     if [ ! -f "$name" ]; then
-        curl -fL --retry 3 -o "$name" "$base/$name"
+        # rename only a finished download, so an interrupted one is retried.
+        curl -fL --retry 3 -o "$name.part" "$base/$name"
+        mv "$name.part" "$name"
     fi
 }
 
